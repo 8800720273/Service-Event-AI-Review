@@ -1,17 +1,16 @@
 import base64
-import csv
 import hashlib
 import json
 import logging
 import os
 import re
-import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+import mysql.connector
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -22,10 +21,17 @@ app = FastAPI(title='BWA Bin AI Debug POC')
 app.add_middleware(CORSMiddleware, allow_origin_regex=r'chrome-extension://[a-p]{32}', allow_methods=['GET','POST','OPTIONS'], allow_headers=['Content-Type'])
 MODEL=os.getenv('LM_STUDIO_MODEL','qwen/qwen3-vl-30b')
 ENDPOINT=os.getenv('LM_STUDIO_URL','http://127.0.0.1:1234/v1/chat/completions')
-CSV_PATH=Path(__file__).with_name('bin_results.csv')
-HEADERS=['event_id','image_hash','image_url','status','confidence','reason','timestamp_utc']
+DB_CONFIG={
+    'host':os.getenv('MYSQL_HOST','127.0.0.1'),
+    'port':int(os.getenv('MYSQL_PORT','3306')),
+    'user':os.getenv('MYSQL_USER'),
+    'password':os.getenv('MYSQL_PASSWORD'),
+    'database':os.getenv('MYSQL_DATABASE'),
+    'connection_timeout':10,
+    'charset':'utf8mb4',
+    'use_unicode':True,
+}
 ALLOWED={'bwa.stage.3rdeyecam.com','sso-stage-primalgen.s3-accelerate.amazonaws.com'}
-LOCK=threading.Lock()
 
 class ImageInput(BaseModel):
     card_id: str = ''
@@ -45,15 +51,38 @@ async def trace_requests(request:Request, call_next):
         logger.exception('UNHANDLED %s %s',request.method,request.url.path)
         raise
 
-def rows():
-    if not CSV_PATH.exists():return []
-    with CSV_PATH.open(newline='',encoding='utf-8') as f:return list(csv.DictReader(f))
+@contextmanager
+def database_connection():
+    missing=[name for name in ('user','password','database') if DB_CONFIG[name] is None]
+    if missing:
+        raise RuntimeError('Set MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE before starting the backend.')
+    conn=mysql.connector.connect(**DB_CONFIG)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-def write(row):
-    with CSV_PATH.open('a',newline='',encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=HEADERS)
-        if f.tell()==0:writer.writeheader()
-        writer.writerow(row)
+def initialize_database():
+    with database_connection() as conn, conn.cursor(dictionary=True) as cursor:
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS bin_results (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                event_id VARCHAR(100) NOT NULL,
+                image_hash CHAR(64) NOT NULL,
+                image_url TEXT NOT NULL,
+                status ENUM('OVERLOADED','NOT_OVERLOADED','UNCERTAIN') NOT NULL,
+                confidence DECIMAL(6,5) NOT NULL,
+                reason VARCHAR(300) NOT NULL,
+                timestamp_utc DATETIME(6) NOT NULL,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_bin_results_event_image (event_id,image_hash),
+                KEY idx_bin_results_image_hash (image_hash)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ''')
 
 @app.get('/health')
 def health():
@@ -79,10 +108,17 @@ async def analyze(req:ImageInput):
         raise HTTPException(400,'Image must be 1 byte to 8 MB')
     digest=hashlib.sha256(image).hexdigest()
     logger.info('IMAGE DECODED card=%s bytes=%d hash=%s',card,len(image),digest[:12])
-    with LOCK:
-        saved=rows()
-        existing=next((r for r in saved if r.get('event_id', r.get('card_id'))==card and r['image_hash']==digest),None)
-        cached=next((r for r in saved if r['image_hash']==digest),None)
+    with database_connection() as conn, conn.cursor(dictionary=True) as cursor:
+        cursor.execute(
+            'SELECT status FROM bin_results WHERE event_id=%s AND image_hash=%s',
+            (card,digest),
+        )
+        existing=cursor.fetchone()
+        cursor.execute(
+            'SELECT status,confidence,reason FROM bin_results WHERE image_hash=%s ORDER BY id LIMIT 1',
+            (digest,),
+        )
+        cached=cursor.fetchone()
     if existing:
         logger.info('DUPLICATE CARD card=%s',card)
         return {'card_id':card,'status':existing['status'],'cached':True}
@@ -110,9 +146,32 @@ async def analyze(req:ImageInput):
             logger.exception('LM STUDIO FAILED card=%s',card)
             raise HTTPException(502,f'LM Studio classification failed: {exc}')
         logger.info('LM STUDIO RESULT card=%s status=%s confidence=%.2f',card,status,confidence)
-    record={'event_id':card,'image_hash':digest,'image_url':req.image_url,'status':status,'confidence':confidence,'reason':reason,'timestamp_utc':datetime.now(timezone.utc).isoformat()}
-    with LOCK:
-        if not any(r.get('event_id', r.get('card_id'))==card and r['image_hash']==digest for r in rows()):
-            write(record)
-            logger.info('CSV SAVED card=%s status=%s',card,status)
-    return {'card_id':card,'status':status,'cached':bool(cached)}
+    with database_connection() as conn, conn.cursor(dictionary=True) as cursor:
+        cursor.execute(
+            '''
+            INSERT IGNORE INTO bin_results
+                (event_id,image_hash,image_url,status,confidence,reason,timestamp_utc)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+            ''',
+            (
+                card,digest,req.image_url,status,confidence,reason,
+                datetime.now(timezone.utc).replace(tzinfo=None),
+            ),
+        )
+        inserted=cursor.rowcount
+        cursor.execute(
+            'SELECT status FROM bin_results WHERE event_id=%s AND image_hash=%s',
+            (card,digest),
+        )
+        saved=cursor.fetchone()
+    if not saved:
+        raise RuntimeError('Classification result was not persisted to MySQL.')
+    if inserted:
+        logger.info('DATABASE SAVED table=bin_results card=%s status=%s',card,status)
+    else:
+        logger.info('DUPLICATE CARD card=%s',card)
+    return {'card_id':card,'status':saved['status'],'cached':bool(cached) or not inserted}
+
+@app.on_event('startup')
+def startup():
+    initialize_database()
